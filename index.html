@@ -1,0 +1,353 @@
+en el software story articulate estoy insertando este html que reproduce un video como un "web object", hasta ahora el video se reproduce, pero no esta haciendo bien el chroma key, el video (q originalmente tiene un fondo verde) el codigo le saca el verde, pero queda con un fondo negro, como diablos puedo hacer para que quede transparente
+
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Visor 360° - Three.js Puro (Compatible Articulate)</title>
+
+  <style>
+    html, body { 
+      margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#000; 
+      font-family: Arial, sans-serif;
+    }
+    #container { width:100%; height:100%; position:relative; }
+    #statusIndicator{
+      position:absolute; top:10px; right:10px; background:rgba(0,0,0,.7); color:#fff;
+      padding:5px 10px; border-radius:4px; font-size:12px; z-index:1000;
+    }
+    .status-connected{ background:rgba(0,128,0,.8); }
+    .status-disconnected{ background:rgba(128,0,0,.8); }
+    #loadingPlaceholder {
+      position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      color: white; text-align: center; z-index: 100;
+    }
+  </style>
+</head>
+<body>
+  <div id="statusIndicator" class="status-disconnected">Inicializando...</div>
+  <div id="loadingPlaceholder">Cargando experiencia 360°...</div>
+  <div id="container"></div>
+
+  <!-- Three.js desde CDN confiable -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+  <script>
+  (function(){
+    // Canal único por instancia (con fallback si BroadcastChannel falla)
+    const CHANNEL = `svideo360_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+    let isLeader = true;
+
+    function updateStatus(text, className) {
+      const statusIndicator = document.getElementById('statusIndicator');
+      statusIndicator.textContent = text;
+      statusIndicator.className = className;
+    }
+
+    // Sistema de liderazgo con fallback
+    try {
+      const bc = new BroadcastChannel(CHANNEL);
+      const MY_TS = Date.now();
+      
+      bc.onmessage = (e)=>{
+        const d = e.data||{};
+        if (d.type === 'HELLO' && d.ts < MY_TS) {
+          isLeader = false;
+          document.body.style.display = 'none';
+        }
+      };
+      bc.postMessage({ type:'HELLO', ts: MY_TS });
+    } catch (e) {
+      console.log('BroadcastChannel no disponible, continúo como único líder');
+    }
+
+    if (!isLeader) return;
+
+    // Variables principales
+    let scene, camera, renderer, sphere, videoPlane, video;
+    let mouse = { x: 0, y: 0 };
+    let isMouseDown = false;
+    let phi = 0, theta = Math.PI / 2;
+    let currentZoom = 1;
+
+    // Inicialización
+    function init() {
+      updateStatus('Creando escena 3D...', 'status-disconnected');
+
+      // Crear escena
+      scene = new THREE.Scene();
+      
+      // Crear cámara
+      camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+      camera.position.set(0, 0, 0);
+      
+      // Rotación inicial: 90 grados hacia la derecha
+      phi = -Math.PI / 2;
+
+      // Crear renderer con configuración específica para transparencias
+      renderer = new THREE.WebGLRenderer({ 
+        antialias: true,
+        alpha: true,
+        premultipliedAlpha: false
+      });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.sortObjects = false;
+      renderer.autoClear = true;
+      document.getElementById('container').appendChild(renderer.domElement);
+
+      // Cargar fondo 360°
+      const loader = new THREE.TextureLoader();
+      loader.crossOrigin = 'anonymous';
+      loader.load('fondo.jpg', function(texture) {
+        // Crear esfera para el fondo
+        const geometry = new THREE.SphereGeometry(100, 32, 32);
+        const material = new THREE.MeshBasicMaterial({ 
+          map: texture,
+          side: THREE.BackSide
+        });
+        sphere = new THREE.Mesh(geometry, material);
+        scene.add(sphere);
+        
+        initVideo();
+      }, undefined, function(error) {
+        console.error('Error cargando fondo:', error);
+        updateStatus('Error cargando fondo', 'status-disconnected');
+      });
+
+      // Controles de mouse
+      setupControls();
+      
+      // Aplicar rotación inicial después de configurar controles
+      updateCameraPosition();
+      
+      // Iniciar loop de renderizado
+      animate();
+      
+      // Redimensionar
+      window.addEventListener('resize', onWindowResize, false);
+    }
+
+    function initVideo() {
+      updateStatus('Cargando video...', 'status-disconnected');
+      
+      // Crear elemento de video
+      video = document.createElement('video');
+      video.src = 'personaje.webm';
+      video.crossOrigin = 'anonymous';
+      video.preload = 'auto';
+      video.playsInline = true;
+      video.muted = true;
+      video.loop = true;
+
+      video.addEventListener('canplay', function() {
+        // Crear textura de video
+        const videoTexture = new THREE.VideoTexture(video);
+        videoTexture.minFilter = THREE.LinearFilter;
+        videoTexture.magFilter = THREE.LinearFilter;
+
+        // Primero probemos sin shader, solo material básico transparente
+        // para verificar que el video funciona
+        const basicMaterial = new THREE.MeshBasicMaterial({ 
+          map: videoTexture,
+          transparent: true,
+          opacity: 1.0
+        });
+
+        // Crear plano para el video
+        const planeGeometry = new THREE.PlaneGeometry(8, 12);
+        
+        videoPlane = new THREE.Mesh(planeGeometry, basicMaterial);
+        // Posicionar video 90 grados hacia la derecha
+        videoPlane.position.set(20, 2, 0); // A la derecha de la posición inicial
+        
+        scene.add(videoPlane);
+
+        document.getElementById('loadingPlaceholder').style.display = 'none';
+        
+        // Iniciar autoplay
+        setTimeout(startAutoplay, 500);
+      });
+
+      video.addEventListener('error', function(e) {
+        console.error('Error cargando video:', e);
+        updateStatus('Error cargando video', 'status-disconnected');
+      });
+    }
+
+    async function startAutoplay() {
+      try {
+        await video.play();
+        video.muted = false;
+        updateStatus('Reproduciendo automáticamente', 'status-connected');
+      } catch (error) {
+        console.log('Autoplay bloqueado:', error);
+        updateStatus('Listo (click para reproducir)', 'status-connected');
+      }
+    }
+
+    function setupControls() {
+      const canvas = renderer.domElement;
+
+      canvas.addEventListener('mousedown', onMouseDown, false);
+      canvas.addEventListener('mousemove', onMouseMove, false);
+      canvas.addEventListener('mouseup', onMouseUp, false);
+      canvas.addEventListener('wheel', onWheel, false);
+
+      // Touch events para móviles
+      canvas.addEventListener('touchstart', onTouchStart, false);
+      canvas.addEventListener('touchmove', onTouchMove, false);
+      canvas.addEventListener('touchend', onTouchEnd, false);
+    }
+
+    function onMouseDown(event) {
+      isMouseDown = true;
+      mouse.x = event.clientX;
+      mouse.y = event.clientY;
+    }
+
+    function onMouseMove(event) {
+      if (!isMouseDown) return;
+
+      const deltaX = event.clientX - mouse.x;
+      const deltaY = event.clientY - mouse.y;
+
+      phi -= deltaX * 0.01;
+      theta += deltaY * 0.01;
+      theta = Math.max(0.1, Math.min(Math.PI - 0.1, theta));
+
+      mouse.x = event.clientX;
+      mouse.y = event.clientY;
+
+      updateCameraPosition();
+    }
+
+    function onMouseUp() {
+      isMouseDown = false;
+    }
+
+    function onWheel(event) {
+      event.preventDefault();
+      currentZoom += event.deltaY * 0.001;
+      currentZoom = Math.max(0.5, Math.min(2.0, currentZoom));
+      camera.zoom = currentZoom;
+      camera.updateProjectionMatrix();
+    }
+
+    // Touch events
+    let touchStart = { x: 0, y: 0 };
+    
+    function onTouchStart(event) {
+      event.preventDefault();
+      if (event.touches.length === 1) {
+        touchStart.x = event.touches[0].clientX;
+        touchStart.y = event.touches[0].clientY;
+      }
+    }
+
+    function onTouchMove(event) {
+      event.preventDefault();
+      if (event.touches.length === 1) {
+        const deltaX = event.touches[0].clientX - touchStart.x;
+        const deltaY = event.touches[0].clientY - touchStart.y;
+
+        phi -= deltaX * 0.01;
+        theta += deltaY * 0.01;
+        theta = Math.max(0.1, Math.min(Math.PI - 0.1, theta));
+
+        touchStart.x = event.touches[0].clientX;
+        touchStart.y = event.touches[0].clientY;
+
+        updateCameraPosition();
+      }
+    }
+
+    function onTouchEnd(event) {
+      event.preventDefault();
+    }
+
+    function updateCameraPosition() {
+      const x = Math.sin(theta) * Math.cos(phi);
+      const y = Math.cos(theta);
+      const z = Math.sin(theta) * Math.sin(phi);
+      
+      camera.lookAt(x, y, z);
+    }
+
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      
+      // Hacer que el video siempre mire a la cámara
+      if (videoPlane && camera) {
+        videoPlane.lookAt(camera.position);
+      }
+      
+      // El canvas ya se actualiza en su propio loop
+
+      renderer.render(scene, camera);
+    }
+
+    // API para Storyline
+    window.videoPlay = () => {
+      if (video) {
+        video.play().catch(console.error);
+        updateStatus('Reproduciendo', 'status-connected');
+      }
+    };
+
+    window.videoPause = () => {
+      if (video) {
+        video.pause();
+        updateStatus('Pausado', 'status-connected');
+      }
+    };
+
+    window.videoSeek = (t) => {
+      if (video) {
+        video.currentTime = Math.max(0, Number(t) || 0);
+      }
+    };
+
+    window.videoSetVolume = (v) => {
+      if (video) {
+        video.volume = Math.max(0, Math.min(1, Number(v) || 0));
+      }
+    };
+
+    // Events del video
+    document.addEventListener('DOMContentLoaded', function() {
+      setTimeout(() => {
+        if (video) {
+          video.addEventListener('play', () => updateStatus('Reproduciendo', 'status-connected'));
+          video.addEventListener('pause', () => updateStatus('Pausado', 'status-connected'));
+          video.addEventListener('ended', () => updateStatus('Terminado', 'status-connected'));
+        }
+      }, 1000);
+    });
+
+    // Pausar cuando no es visible
+    document.addEventListener('visibilitychange', () => {
+      if (video && document.hidden && !video.paused) {
+        video.pause();
+      }
+    });
+
+    // Inicializar cuando esté listo
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
+
+    console.log('🎯 Visor 360° con Three.js inicializado');
+  })();
+  </script>
+</body>
+</html>
